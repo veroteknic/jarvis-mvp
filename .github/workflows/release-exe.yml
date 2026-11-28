@@ -1,0 +1,52 @@
+name: Build Windows EXE
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Build EXE with PyInstaller
+        run: |
+          pyinstaller --noconfirm --clean --name Jarvis --windowed `
+            --add-data "static;static" `
+            --add-data ".env.example;." `
+            --hidden-import app `
+            --hidden-import db `
+            --hidden-import tools `
+            --hidden-import desktop `
+            --collect-submodules uvicorn `
+            --collect-submodules fastapi `
+            --collect-submodules starlette `
+            --collect-submodules anyio `
+            desktop_app.py
+
+      - name: Package artifact
+        run: |
+          Compress-Archive -Path dist/Jarvis/* -DestinationPath dist/Jarvis-Windows.zip
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis-Windows
+          path: dist/Jarvis-Windows.zip
+
+      - name: Attach to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Jarvis-Windows.zip

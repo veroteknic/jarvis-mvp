@@ -1,0 +1,16 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+venv/
+data/*.db
+data/smoke_test.db
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+build/
+dist/
+*.spec
+.pyinstaller/
