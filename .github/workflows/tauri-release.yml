@@ -148,34 +148,36 @@ jobs:
           $channel = "${{ env.CARLA_UPDATE_CHANNEL }}"
           $sha = "${{ github.sha }}"
           $short = $sha.Substring(0,7)
-          @"
-          ## CARLA $ver ($channel)
+          $notes = @"
+          ## CARLA v$ver ($channel)
 
-          **Windows install (recommended):** download `CARLA_${ver}_x64-setup.exe` below.
+          **Primary Windows download:** ``CARLA_${ver}_x64-setup.exe``
 
-          ### What's in this release
+          ### Install
+          1. Download ``CARLA_${ver}_x64-setup.exe`` from Assets below.
+          2. Run the installer.
+          3. Launch CARLA. User data is stored in ``%LOCALAPPDATA%\CARLA`` by default.
+
+          ### What's included
           - Tauri desktop app (Windows x64 NSIS installer)
           - Bundled Python backend (`carla-backend`)
           - Signed updater metadata (`latest.json`/`latest-beta.json`)
 
-          ### Install
-          1. Download `CARLA_${ver}_x64-setup.exe`.
-          2. Run installer.
-          3. Launch CARLA. User data is stored in `%LOCALAPPDATA%\CARLA` by default.
-
           ### Notes
-          - Channel: `$channel`
-          - Commit: `$short`
-          - If Ollama is configured, ensure `%LOCALAPPDATA%\CARLA\.env` has `OPENAI_BASE_URL`/`OPENAI_MODEL` and restart CARLA.
-          "@ | Set-Content release-assets/RELEASE_NOTES.md -Encoding UTF8
+          - Channel: ``$channel``
+          - Commit: ``$short``
+          - If using Ollama, set ``OPENAI_BASE_URL`` / ``OPENAI_MODEL`` in ``%LOCALAPPDATA%\CARLA\.env`` and restart CARLA.
+          "@
+          $notes | Set-Content release-assets/RELEASE_NOTES.md -Encoding UTF8
           "body_path=release-assets/RELEASE_NOTES.md" >> $env:GITHUB_OUTPUT
+          "version=$ver" >> $env:GITHUB_OUTPUT
 
       - name: Publish rolling prerelease on master push
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: carla-beta-${{ github.run_number }}-${{ github.sha }}
-          name: CARLA Beta ${{ github.run_number }} - ${{ github.sha }}
+          tag_name: v${{ steps.release_notes.outputs.version }}-beta.${{ github.run_number }}
+          name: CARLA v${{ steps.release_notes.outputs.version }} Beta ${{ github.run_number }}
           body_path: release-assets/RELEASE_NOTES.md
           prerelease: true
           make_latest: false
@@ -189,5 +191,6 @@ jobs:
         with:
           body_path: release-assets/RELEASE_NOTES.md
           prerelease: ${{ github.event_name == 'release' && github.event.release.prerelease || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
+          make_latest: ${{ !(github.event_name == 'release' && github.event.release.prerelease || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc')) }}
           files: release-assets/*
           generate_release_notes: false
