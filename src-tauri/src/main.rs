@@ -11,7 +11,11 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tauri::State;
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Manager, State, WindowEvent,
+};
 
 #[cfg(windows)]
 mod win_job {
@@ -395,6 +399,14 @@ fn quit_app(app: tauri::AppHandle, state: State<'_, SharedBackend>) {
     app.exit(0);
 }
 
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
 fn main() {
     let project = project_dir();
     let log_path = logs_dir(&project).join(format!("tauri-backend-{}.log", now_stamp()));
@@ -415,18 +427,65 @@ fn main() {
     }));
 
     let startup_manager = manager.clone();
+    let tray_manager = manager.clone();
+    let exit_manager = manager.clone();
+
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
         .manage(manager.clone())
         .invoke_handler(tauri::generate_handler![backend_status, restart_backend, quit_app])
-        .setup(move |_app| {
+        .setup(move |app| {
+            let show = MenuItem::with_id(app, "show", "Show CARLA", true, None::<&str>)?;
+            let restart = MenuItem::with_id(app, "restart", "Restart Backend", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &restart, &quit])?;
+
+            let mut tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("CARLA")
+                .on_menu_event({
+                    let tray_manager = tray_manager.clone();
+                    move |app, event| match event.id().as_ref() {
+                        "show" => show_main_window(app),
+                        "restart" => {
+                            let m = tray_manager.clone();
+                            stop_backend(&m);
+                            start_backend(m);
+                        }
+                        "quit" => {
+                            stop_backend(&tray_manager);
+                            app.exit(0);
+                        }
+                        _ => {}
+                    }
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            let _tray = tray.build(app)?;
+
             start_backend(startup_manager.clone());
             Ok(())
         })
-        .on_window_event(move |_window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
-                stop_backend(&manager);
+        .on_window_event(move |window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                // Keep CARLA running in tray; use tray Quit to fully exit.
+                let _ = window.hide();
+                api.prevent_close();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running CARLA Tauri app");
+        .build(tauri::generate_context!())
+        .expect("error while building CARLA Tauri app")
+        .run(move |_app_handle, event| {
+            if let tauri::RunEvent::ExitRequested { .. } = event {
+                stop_backend(&exit_manager);
+            }
+        });
 }

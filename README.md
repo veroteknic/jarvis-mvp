@@ -56,7 +56,7 @@ Open http://127.0.0.1:8000
 
 ## Run Tauri desktop shell (foundation, in progress)
 
-The Tauri shell starts/manages the Python backend and loads the existing CARLA UI. Keep the Python launch path available as fallback.
+The Tauri shell is the intended native desktop home for CARLA. It starts/manages the Python backend and loads the existing CARLA UI. Keep the Python launch path available as fallback.
 
 ```powershell
 # 1) Python deps ready
@@ -75,10 +75,16 @@ $env:CARLA_PYTHON=(Join-Path (Get-Location) ".venv\Scripts\python.exe")
 .\src-tauri\target\debug\carla-tauri.exe
 ```
 
+Desktop behavior:
+- **Close window** hides CARLA to the system tray (backend keeps running).
+- **Tray icon**: left-click to show; menu has Show, Restart Backend, Quit.
+- **Quit** from tray exits cleanly and stops the Python backend.
+- **Single instance**: launching CARLA again focuses the existing window.
+
 Notes:
 - Tauri logs backend output under `data/logs/tauri-backend-*.log`.
 - If the app shows a startup error, check that `.venv` exists and dependencies are installed.
-- Tauri lifecycle is still being stabilised; if you see orphaned processes, kill them with Task Manager or `taskkill /IM carla-tauri.exe /T /F`.
+- Lifecycle is improved (Job Object + taskkill fallback), but still being stabilised; report orphaned processes if seen.
 
 ## Optional: Rust desktop agent (Phase 1 slice)
 
@@ -172,32 +178,163 @@ pyinstaller --noconfirm --clean --name Jarvis --windowed --add-data "static;stat
   - chat flow should ask before PC-state-changing actions
 - **Do not expose publicly** without auth, HTTPS, rate limits, and audit controls. Current auth is M2-scaffolded and disabled by default for local MVP.
 
-## Continuing development on another machine (laptop)
+## Develop and use CARLA on your laptop (step by step)
 
-1. **Clone and pull**:
+Use this when you want to pick up work on another Windows machine.
+
+### 1. Install prerequisites
+
+1. **Git**: install [Git for Windows](https://git-scm.com/download/win).
+2. **Python 3.10+**: install from [python.org](https://www.python.org/downloads/) and check **Add Python to PATH**.
+3. **Node.js/npm** (optional, for Tauri/frontend tooling): [nodejs.org](https://nodejs.org/).
+4. **Rust stable MSVC** (optional, for Rust agent/Tauri shell): install from [rustup.rs](https://rustup.rs/). After install, restart terminal and check:
    ```powershell
-   git clone https://github.com/veroteknic/jarvis-mvp.git
-   cd jarvis-mvp
-   git pull
+   rustc --version
+   cargo --version
    ```
-2. **Create a venv and install deps**:
+5. **Ollama** (optional, for local LLM): [ollama.com](https://ollama.com/).
+
+### 2. Clone the repo
+
+```powershell
+cd $HOME\Documents
+git clone https://github.com/veroteknic/jarvis-mvp.git
+cd jarvis-mvp
+```
+
+If you already cloned it:
+
+```powershell
+cd $HOME\Documents\jarvis-mvp
+git checkout master
+git pull origin master
+```
+
+### 3. Set up Python
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements-dev.txt
+```
+
+If PowerShell blocks activation, run once:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+### 4. Create local config
+
+```powershell
+python env_setup.py
+```
+
+- Creates `.env` from `.env.example` **only if missing**.
+- **Never overwrites** an existing `.env`.
+- `.env` is gitignored; put secrets/config there.
+
+Edit `.env` for Ollama/local LLM:
+
+```env
+OPENAI_API_KEY=ollama
+OPENAI_BASE_URL=http://localhost:11434/v1
+OPENAI_MODEL=llama3.2:3b
+```
+
+If you don’t set an LLM, CARLA still runs in local rule/tool mode.
+
+### 5. Run CARLA (pick one)
+
+**A. Stable Python desktop app (recommended for normal use):**
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python desktop_app.py
+```
+
+**B. Backend + browser (dev):**
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+uvicorn app:app --reload --host 127.0.0.1 --port 8000
+```
+
+Open http://127.0.0.1:8000
+
+**C. Tauri desktop shell (native shell, in progress):**
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+$env:Path="$env:USERPROFILE\.cargo\bin;$env:Path"
+cargo build --manifest-path src-tauri/Cargo.toml
+$env:CARLA_PROJECT_DIR=(Get-Location).Path
+$env:CARLA_PYTHON=(Join-Path (Get-Location) ".venv\Scripts\python.exe")
+.\src-tauri\target\debug\carla-tauri.exe
+```
+
+Tauri behavior: closing the window hides to tray; use tray **Quit** to fully exit.
+
+### 6. Use CARLA
+
+In chat, try:
+
+```text
+system info
+get volume
+set volume 30 confirm
+search files README.md
+Open Discord
+launch notepad confirm
+remember: I prefer short replies
+add note: buy milk
+```
+
+Sensitive/PC-changing actions should ask for confirmation.
+
+### 7. Make changes safely
+
+1. Create a branch:
    ```powershell
-   python -m venv .venv
+   git checkout -b my-laptop-change
+   ```
+2. Run tests before commit:
+   ```powershell
    .\.venv\Scripts\Activate.ps1
-   pip install -r requirements-dev.txt
-   ```
-3. **Create local config (safe)**:
-   ```powershell
-   python env_setup.py
-   ```
-   This creates `.env` from `.env.example` only if missing. It never overwrites an existing `.env`.
-4. **Copy over secrets/settings manually** if needed: `.env` is gitignored - set your `OPENAI_API_KEY`/`OPENAI_BASE_URL`/`OPENAI_MODEL` on the laptop.
-5. **Data is local**: `data/` is gitignored. Your conversations/memories/DB do not sync through git. Copy `data/` only if you intentionally want to move local state.
-6. **Rust/Tauri (optional)**: install Rust via [rustup.rs](https://rustup.rs/), then build `desktop_agent_rs` and/or `src-tauri` as above.
-7. **Before pushing changes**:
-   ```powershell
    python -m pytest tests -q
    ```
+3. Check what changed:
+   ```powershell
+   git status
+   git diff
+   ```
+4. Commit only relevant files:
+   ```powershell
+   git add <files>
+   git commit -m "Describe change"
+   ```
+5. Push:
+   ```powershell
+   git push -u origin my-laptop-change
+   ```
+
+### 8. What does NOT sync through GitHub
+
+- `.env` - secrets and local config (gitignored).
+- `data/` - local SQLite DB, conversations, memories, logs (gitignored).
+- `.venv/`, Rust `target/`, build outputs (gitignored).
+
+If you want to move local state to laptop, copy `data/` manually. Do **not** commit it.
+
+### 9. Quick troubleshooting
+
+- **`python` not found** - reinstall Python with PATH enabled.
+- **Activation blocked** - `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+- **`cargo` not found** - install Rust, restart terminal.
+- **Ollama errors** - start Ollama; check `OPENAI_BASE_URL=http://localhost:11434/v1`.
+- **Tauri backend fails** - check `data/logs/tauri-backend-*.log`; ensure venv deps installed.
+- **Orphaned processes** - Task Manager or `taskkill /IM carla-tauri.exe /T /F`.
 
 ## Useful env vars
 
