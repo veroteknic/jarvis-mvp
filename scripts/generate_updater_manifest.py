@@ -21,17 +21,24 @@ def main():
     ap.add_argument('--tag', required=True)
     args = ap.parse_args()
     assets = Path(args.assets_dir)
-    zips = sorted(assets.glob('*nsis.zip'))
-    if not zips:
-        print('No nsis.zip found', file=sys.stderr)
+    # Prefer Tauri updater nsis.zip, fall back to setup exe (some configurations emit exe+sig)
+    candidates = sorted(assets.glob('*nsis.zip')) or sorted(assets.glob('*-setup.exe')) or sorted(assets.glob('*.exe'))
+    candidates = [c for c in candidates if not c.name.endswith('.sig')]
+    if not candidates:
+        print('No updater artifact found (.nsis.zip or .exe)', file=sys.stderr)
         sys.exit(1)
-    zip_path = zips[0]
-    sig_path = Path(str(zip_path) + '.sig')
+    artifact = candidates[0]
+    sig_path = Path(str(artifact) + '.sig')
     if not sig_path.exists():
-        print(f'Missing signature: {sig_path}', file=sys.stderr)
-        sys.exit(1)
+        # Tauri may name signature as .nsis.zip.sig while artifact is different? try common patterns
+        alt = assets / (artifact.name + '.sig')
+        if alt.exists():
+            sig_path = alt
+        else:
+            print(f'Missing signature: {sig_path}', file=sys.stderr)
+            sys.exit(1)
     signature = sig_path.read_text(encoding='utf-8').strip()
-    url = f"https://github.com/{args.repo}/releases/download/{args.tag}/{zip_path.name}"
+    url = f"https://github.com/{args.repo}/releases/download/{args.tag}/{artifact.name}"
     manifest = {
         'version': args.version,
         'notes': args.notes,

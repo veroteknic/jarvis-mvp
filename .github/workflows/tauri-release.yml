@@ -87,8 +87,10 @@ jobs:
             src-tauri -> target
 
       - name: Install Tauri CLI
-        shell: pwsh
-        run: cargo install tauri-cli --version "^2.0.0" --locked
+        uses: taiki-e/cache-cargo-install-action@v3
+        with:
+          tool: tauri-cli@2.13.0
+          locked: true
 
       - name: Validate updater signing configuration
         shell: pwsh
