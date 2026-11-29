@@ -8,6 +8,15 @@ This document covers the Tauri-based Windows release pipeline and Tauri v2 updat
 - **Updater artifacts**: Tauri-generated updater bundles/signatures and `latest.json` (stable) / `latest-beta.json` (beta) published to GitHub Releases.
 - **Legacy/dev fallback**: PyInstaller EXE workflow `.github/workflows/release-exe.yml` is manual-only and produces `Jarvis-Windows-legacy.zip`. It is not the primary CARLA desktop application.
 
+## User-facing release checklist
+
+When publishing a release, ensure the GitHub Release page includes:
+- `CARLA_*_x64-setup.exe` (primary download)
+- `CARLA_*_x64-setup.exe.sig` (updater signature)
+- `latest.json` or `latest-beta.json` (updater metadata)
+- Short install notes (download exe, run installer, data lives in `%LOCALAPPDATA%\CARLA`)
+- Known limitations/caveats (updater E2E status, model requirements, etc.)
+
 ## Authoritative version
 
 Use `src-tauri/tauri.conf.json` `version` as the authoritative desktop app version. Keep these in sync when releasing:

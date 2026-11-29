@@ -37,6 +37,16 @@ from tools import run_tool, tool_specs, utc_now
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env", override=False)
 load_dotenv(BASE_DIR.parent / ".env", override=False)
+# Installed/Tauri runtime: user data dir (e.g. %LOCALAPPDATA%\CARLA) holds .env/config
+_data_dir_env = os.getenv("JARVIS_DATA_DIR", "").strip()
+if _data_dir_env:
+    load_dotenv(Path(_data_dir_env).expanduser() / ".env", override=False)
+else:
+    try:
+        from paths import data_dir as _data_dir
+        load_dotenv(_data_dir() / ".env", override=False)
+    except Exception:
+        pass
 
 JARVIS_NAME = os.getenv("JARVIS_NAME", "Jarvis")
 PERSONA_FILE = os.getenv("JARVIS_PERSONA_FILE", "persona.md")
@@ -115,14 +125,22 @@ def sanitized_error(kind: str) -> str:
 def load_persona() -> str:
     """Load style-only persona text. Identity/safety are defined in fixed prompt layers."""
     path = Path(PERSONA_FILE)
-    if not path.is_absolute():
-        path = BASE_DIR / path
-    if not path.exists():
-        return ""
+    candidates = [path] if path.is_absolute() else [BASE_DIR / path, Path.cwd() / path]
+    data_env = os.getenv("JARVIS_DATA_DIR", "").strip()
+    if data_env:
+        candidates.append(Path(data_env).expanduser() / path.name)
     try:
-        return path.read_text(encoding="utf-8").strip()
+        from paths import data_dir as _dd
+        candidates.append(_dd() / path.name)
     except Exception:
-        return ""
+        pass
+    for cand in candidates:
+        try:
+            if cand.exists():
+                return cand.read_text(encoding="utf-8").strip()
+        except Exception:
+            continue
+    return ""
 
 def _setup_logging() -> None:
     logs_dir().mkdir(parents=True, exist_ok=True)

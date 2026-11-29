@@ -153,8 +153,13 @@ Optional generation settings:
 
 Provider errors shown in chat are sanitised; raw exceptions, URLs, and keys are not exposed.
 
-## Windows EXE releases
-GitHub Actions workflow (`.github/workflows/release-exe.yml`) builds a Windows EXE on release publish / manual dispatch using PyInstaller and attaches `Jarvis-Windows.zip` to the release.
+## Downloads / Releases
+
+**Primary Windows download:** [GitHub Releases](https://github.com/veroteknic/jarvis-mvp/releases) — get the latest `CARLA_*_x64-setup.exe` (Tauri installer).
+
+- **Stable/beta channels**: releases include signed updater metadata (`latest.json` / `latest-beta.json`). The installed app can check for updates.
+- **Legacy fallback**: `.github/workflows/release-exe.yml` is manual-only and produces `Jarvis-Windows-legacy.zip` (old PyInstaller launcher, not primary).
+- **Release/signing docs**: [`docs/RELEASE_AND_UPDATES.md`](docs/RELEASE_AND_UPDATES.md).
 
 Local build:
 ```powershell

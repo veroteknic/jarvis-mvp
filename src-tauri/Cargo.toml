@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "carla-tauri"
 version = "0.2.0"
 description = "CARLA desktop shell"

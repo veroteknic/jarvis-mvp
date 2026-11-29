@@ -140,22 +140,54 @@ jobs:
           name: carla-tauri-windows
           path: release-assets/*
 
+      - name: Prepare release notes
+        id: release_notes
+        shell: pwsh
+        run: |
+          $ver = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $channel = "${{ env.CARLA_UPDATE_CHANNEL }}"
+          $sha = "${{ github.sha }}"
+          $short = $sha.Substring(0,7)
+          @"
+          ## CARLA $ver ($channel)
+
+          **Windows install (recommended):** download `CARLA_${ver}_x64-setup.exe` below.
+
+          ### What's in this release
+          - Tauri desktop app (Windows x64 NSIS installer)
+          - Bundled Python backend (`carla-backend`)
+          - Signed updater metadata (`latest.json`/`latest-beta.json`)
+
+          ### Install
+          1. Download `CARLA_${ver}_x64-setup.exe`.
+          2. Run installer.
+          3. Launch CARLA. User data is stored in `%LOCALAPPDATA%\CARLA` by default.
+
+          ### Notes
+          - Channel: `$channel`
+          - Commit: `$short`
+          - If Ollama is configured, ensure `%LOCALAPPDATA%\CARLA\.env` has `OPENAI_BASE_URL`/`OPENAI_MODEL` and restart CARLA.
+          "@ | Set-Content release-assets/RELEASE_NOTES.md -Encoding UTF8
+          "body_path=release-assets/RELEASE_NOTES.md" >> $env:GITHUB_OUTPUT
+
       - name: Publish rolling prerelease on master push
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: carla-beta-${{ github.run_number }}-${{ github.sha }}
-          name: CARLA Beta ${{ github.run_number }} (${{ github.sha }})
+          name: CARLA Beta ${{ github.run_number }} - ${{ github.sha }}
+          body_path: release-assets/RELEASE_NOTES.md
           prerelease: true
           make_latest: false
           draft: false
-          generate_release_notes: true
+          generate_release_notes: false
           files: release-assets/*
 
       - name: Publish tag/release build
         if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release-assets/RELEASE_NOTES.md
           prerelease: ${{ github.event_name == 'release' && github.event.release.prerelease || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
           files: release-assets/*
-          generate_release_notes: true
+          generate_release_notes: false
