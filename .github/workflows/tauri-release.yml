@@ -151,22 +151,22 @@ jobs:
           $notes = @"
           ## CARLA v$ver ($channel)
 
-          **Primary Windows download:** ``CARLA_${ver}_x64-setup.exe``
+          **Primary Windows download:** CARLA_${ver}_x64-setup.exe
 
           ### Install
-          1. Download ``CARLA_${ver}_x64-setup.exe`` from Assets below.
+          1. Download **CARLA_${ver}_x64-setup.exe** from Assets below.
           2. Run the installer.
-          3. Launch CARLA. User data is stored in ``%LOCALAPPDATA%\CARLA`` by default.
+          3. Launch CARLA. User data is stored in **%LOCALAPPDATA%\CARLA** by default.
 
           ### What's included
           - Tauri desktop app (Windows x64 NSIS installer)
           - Bundled Python backend (`carla-backend`)
-          - Signed updater metadata (`latest.json`/`latest-beta.json`)
+          - Signed updater metadata (latest.json / latest-beta.json)
 
           ### Notes
-          - Channel: ``$channel``
-          - Commit: ``$short``
-          - If using Ollama, set ``OPENAI_BASE_URL`` / ``OPENAI_MODEL`` in ``%LOCALAPPDATA%\CARLA\.env`` and restart CARLA.
+          - Channel: **$channel**
+          - Commit: **$short**
+          - If using Ollama, set OPENAI_BASE_URL / OPENAI_MODEL in **%LOCALAPPDATA%\CARLA\.env** and restart CARLA.
           "@
           $notes | Set-Content release-assets/RELEASE_NOTES.md -Encoding UTF8
           "body_path=release-assets/RELEASE_NOTES.md" >> $env:GITHUB_OUTPUT
