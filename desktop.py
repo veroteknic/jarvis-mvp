@@ -449,17 +449,35 @@ def _normalize_agent_response(resp: dict[str, Any], name: str) -> dict[str, Any]
         out["agent"] = "rust"
         out["tool"] = name
         return out
-    err = str(resp.get("error") or "Rust agent error")
-    return {"ok": False, "error": err, "agent": "rust", "tool": name, "fallback": bool(resp.get("fallback"))}
+    err = resp.get("error")
+    if isinstance(err, dict):
+        err = err.get("message") or err.get("code") or "Rust agent error"
+    err = str(err or "Rust agent error")
+    return {"ok": False, "error": err, "agent": "rust", "tool": name, "fallback": bool(resp.get("fallback")), "status": resp.get("status")}
+
+
+BROKER_COMMANDS = {
+    "launch_app", "open_url", "open_path", "list_windows", "focus_window",
+    "list_directory", "search_files", "get_system_info",
+}
 
 
 def run_desktop_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     try:
-        if name in {"launch_app", "open_url", "open_path"} and agent_enabled():
-            agent_resp = call_agent(name, args)
+        if name in BROKER_COMMANDS and agent_enabled():
+            cmd = {
+                "list_directory": "fs.list",
+                "get_system_info": "system.info",
+            }.get(name, name)
+            agent_resp = call_agent(cmd, args)
             if agent_resp.get("ok"):
-                return _normalize_agent_response(agent_resp, name)
-            # fallback to Python only when agent is unavailable; keep hard rejections
+                out = _normalize_agent_response(agent_resp, name)
+                # shape compat
+                if name == "list_directory" and "items" not in out and isinstance(out.get("result"), dict):
+                    out.update(out["result"])
+                if name == "get_system_info" and "system" not in out:
+                    out = {"ok": True, "agent": "rust", "tool": name, "system": out.get("result", out)}
+                return out
             if not agent_resp.get("fallback"):
                 return _normalize_agent_response(agent_resp, name)
         if name == "launch_app":

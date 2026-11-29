@@ -241,7 +241,10 @@ async def run_tool(name: str, args: dict[str, Any], device_id: str, user_id: int
             result.setdefault("ok", False)
             result["tool"] = name
             try:
-                db.log_action(device_id, name, args, "ok" if result.get("ok") else "error", confirmed=bool(args.get("confirmed")), result=result, user_id=user_id)
+                status = "ok" if result.get("ok") else "error"
+                if result.get("status") == "denied":
+                    status = "denied"
+                db.log_action(device_id, name, args, status, confirmed=bool(args.get("confirmed")), result=result, user_id=user_id)
             except Exception:
                 pass
             return json.dumps(result)

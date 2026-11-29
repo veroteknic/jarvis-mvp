@@ -78,6 +78,7 @@ struct BackendManager {
     state: BackendState,
     log_path: PathBuf,
     project_dir: PathBuf,
+    broker_child: Option<Child>,
     #[cfg(windows)]
     job: Option<win_job::Job>,
 }
@@ -154,6 +155,51 @@ fn bundled_backend_exe(resource_dir: &Path) -> Option<PathBuf> {
         resource_dir.join("carla-backend.exe"),
     ];
     candidates.into_iter().find(|p| p.exists())
+}
+
+fn broker_executable(project: &Path, resource_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("CARLA_AGENT_EXE") {
+        let pb = PathBuf::from(p);
+        if pb.exists() { return Some(pb); }
+    }
+    if let Some(rd) = resource_dir {
+        for c in [
+            rd.join("backend").join("desktop_agent_rs").join("target").join("release").join("carla_desktop_agent.exe"),
+            rd.join("backend").join("carla_desktop_agent.exe"),
+            rd.join("carla_desktop_agent.exe"),
+        ] {
+            if c.exists() { return Some(c); }
+        }
+    }
+    for c in [
+        project.join("desktop_agent_rs").join("target").join("release").join("carla_desktop_agent.exe"),
+        project.join("desktop_agent_rs").join("target").join("debug").join("carla_desktop_agent.exe"),
+    ] {
+        if c.exists() { return Some(c); }
+    }
+    None
+}
+
+fn start_broker(project: &Path, resource_dir: Option<&Path>, log_path: &Path) -> Option<Child> {
+    let exe = broker_executable(project, resource_dir)?;
+    let mut cmd = Command::new(&exe);
+    cmd.current_dir(exe.parent().unwrap_or(project))
+        .env("CARLA_AGENT_PIPE", std::env::var("CARLA_AGENT_PIPE").unwrap_or_else(|_| r"\\.\pipe\carla-desktop-agent".to_string()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    append_log(log_path, &format!("starting broker: {}", exe.display()));
+    match cmd.spawn() {
+        Ok(mut child) => {
+            if let Some(out) = child.stdout.take() { spawn_log_reader(out, log_path.to_path_buf(), "broker-stdout"); }
+            if let Some(err) = child.stderr.take() { spawn_log_reader(err, log_path.to_path_buf(), "broker-stderr"); }
+            Some(child)
+        }
+        Err(e) => {
+            append_log(log_path, &format!("broker spawn failed: {}", e));
+            None
+        }
+    }
 }
 
 fn python_executable(project: &Path) -> PathBuf {
@@ -237,14 +283,14 @@ fn set_state(manager: &SharedBackend, status: &str, message: impl Into<String>, 
 }
 
 fn stop_backend(manager: &SharedBackend) {
-    let (child, pid) = {
+    let (child, pid, broker_child) = {
         let mut m = match manager.lock() { Ok(v) => v, Err(_) => return };
         m.state.status = "stopping".to_string();
         m.state.message = "Stopping backend...".to_string();
         let pid = m.state.pid;
         #[cfg(windows)]
         { m.job = None; } // dropping job kills process tree if kill-on-close set
-        (m.child.take(), pid)
+        (m.child.take(), pid, m.broker_child.take())
     };
     if let Some(mut child) = child {
         let _ = child.kill();
@@ -253,6 +299,10 @@ fn stop_backend(manager: &SharedBackend) {
     #[cfg(windows)]
     if let Some(pid) = pid {
         let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+    }
+    if let Some(mut bc) = broker_child {
+        let _ = bc.kill();
+        let _ = bc.wait();
     }
     if let Ok(mut m) = manager.lock() {
         m.state.status = "stopped".to_string();
@@ -298,10 +348,13 @@ fn start_backend(manager: SharedBackend, resource_dir: Option<PathBuf>) {
         }
     };
     let dd = data_dir(&project);
+    let broker_child = start_broker(&project, resource_dir.as_deref(), &log_path);
     let (mut cmd, cmd_desc) = backend_command(&project, port, &dd, resource_dir.as_deref());
     append_log(&log_path, &format!("backend_cmd={} port={} data_dir={}", cmd_desc, port, dd.display()));
     cmd.env("PYTHONUNBUFFERED", "1")
         .env("JARVIS_DATA_DIR", dd.to_string_lossy().to_string())
+        .env("JARVIS_DESKTOP_AGENT", std::env::var("JARVIS_DESKTOP_AGENT").unwrap_or_else(|_| "on".to_string()))
+        .env("CARLA_AGENT_PIPE", std::env::var("CARLA_AGENT_PIPE").unwrap_or_else(|_| r"\\.\pipe\carla-desktop-agent".to_string()))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -329,6 +382,7 @@ fn start_backend(manager: SharedBackend, resource_dir: Option<PathBuf>) {
     {
         if let Ok(mut m) = manager.lock() {
             m.child = Some(child);
+            m.broker_child = broker_child;
             m.state.status = "starting".to_string();
             m.state.message = format!("Backend process started (pid {}). Waiting for health...", pid);
             m.state.port = Some(port);
@@ -556,6 +610,7 @@ fn main() {
     let log_path = logs_dir(&project).join(format!("tauri-backend-{}.log", now_stamp()));
     let manager: SharedBackend = Arc::new(Mutex::new(BackendManager {
         child: None,
+        broker_child: None,
         log_path: log_path.clone(),
         project_dir: project.clone(),
         #[cfg(windows)]
