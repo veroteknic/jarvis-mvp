@@ -112,37 +112,127 @@ def tool_specs() -> list[dict[str, Any]]:
                 "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "save_memory",
+                "description": "Explicitly save a user-approved long-term memory. Only use when the user asks to remember something.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string", "description": "Memory content to save"},
+                        "memory_type": {"type": "string", "description": "fact, preference, goal, or note"},
+                        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+                    },
+                    "required": ["content"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_memories",
+                "description": "List saved long-term memories for this device/user context.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 50}},
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "delete_memory",
+                "description": "Delete a saved memory by ID when the user asks to forget it.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"memory_id": {"type": "integer"}},
+                    "required": ["memory_id"],
+                    "additionalProperties": False,
+                },
+            },
+        },
     ] + desktop_tool_specs()
 
 
-async def run_tool(name: str, args: dict[str, Any], device_id: str) -> str:
+SENSITIVE_TOOLS = {
+    "launch_app", "open_url", "open_path", "read_text_file", "write_text_file",
+    "clipboard_get", "clipboard_set", "send_notification", "search_files",
+    "get_system_info", "get_volume", "set_volume",
+}
+
+CONFIRM_REQUIRED = {"set_volume"}
+CONFIRM_IF_OVERWRITE = {"write_text_file"}
+
+
+def check_tool_permission(name: str, args: dict[str, Any]) -> tuple[bool, str]:
+    # Server-side permission check - model cannot bypass.
+    if name in {"get_time", "add_note", "list_notes", "add_reminder", "list_reminders", "complete_reminder", "list_devices", "web_search", "list_directory", "search_files", "save_memory", "list_memories", "delete_memory", "get_system_info", "get_volume"}:
+        return True, "allowed"
+    if name in CONFIRM_IF_OVERWRITE:
+        if bool(args.get("overwrite")) and not bool(args.get("confirmed")):
+            return False, "confirmation required: overwriting an existing file requires confirmed=true after user approval"
+        return True, "allowed_with_caution"
+    if name in CONFIRM_REQUIRED:
+        if not bool(args.get("confirmed")):
+            return False, f"confirmation required: {name} requires confirmed=true after user approval"
+        return True, "allowed_with_caution"
+    if name in {"launch_app", "open_path", "open_url", "clipboard_set", "send_notification", "clipboard_get", "read_text_file"}:
+        if name == "open_url":
+            url = str(args.get("url", ""))
+            if not (url.startswith("http://") or url.startswith("https://")):
+                return False, "only http/https URLs allowed"
+        return True, "allowed_with_caution"
+    if name in SENSITIVE_TOOLS:
+        return False, "unknown sensitive tool policy"
+    return True, "allowed"
+
+
+async def run_tool(name: str, args: dict[str, Any], device_id: str, user_id: int | None = None) -> str:
     try:
+        allowed, reason = check_tool_permission(name, args)
+        if not allowed:
+            return json.dumps({"ok": False, "error": reason, "permission": "denied", "tool": name})
+
         if name == "get_time":
             return json.dumps({"utc": utc_now()})
         if name == "add_note":
-            note_id = db.add_note(device_id, args["content"])
+            note_id = db.add_note(device_id, args["content"], user_id=user_id)
             return json.dumps({"ok": True, "id": note_id, "content": args["content"]})
         if name == "list_notes":
-            return json.dumps({"notes": db.list_notes(device_id, int(args.get("limit", 10)))})
+            return json.dumps({"notes": db.list_notes(device_id, int(args.get("limit", 10)), user_id=user_id)})
         if name == "add_reminder":
-            reminder_id = db.add_reminder(device_id, args["content"], args.get("due_at"))
+            reminder_id = db.add_reminder(device_id, args["content"], args.get("due_at"), user_id=user_id)
             return json.dumps({"ok": True, "id": reminder_id, "content": args["content"], "due_at": args.get("due_at")})
         if name == "list_reminders":
-            return json.dumps({"reminders": db.list_reminders(device_id, bool(args.get("include_done", False)))})
+            return json.dumps({"reminders": db.list_reminders(device_id, bool(args.get("include_done", False)), user_id=user_id)})
         if name == "complete_reminder":
-            ok = db.complete_reminder(device_id, int(args["reminder_id"]))
+            ok = db.complete_reminder(device_id, int(args["reminder_id"]), user_id=user_id)
             return json.dumps({"ok": ok, "reminder_id": args["reminder_id"]})
         if name == "list_devices":
-            return json.dumps({"devices": db.list_devices()})
+            return json.dumps({"devices": db.list_devices(user_id=user_id)})
         if name == "web_search":
             return await web_search(args["query"])
-        # Desktop/local PC tools
+        if name == "save_memory":
+            mem = db.add_memory(device_id, args["content"], memory_type=args.get("memory_type", "fact"), source="user_explicit", confidence=float(args.get("confidence", 1.0)), status="confirmed", user_id=user_id)
+            return json.dumps({"ok": True, "memory": mem})
+        if name == "list_memories":
+            return json.dumps({"memories": db.list_memories(device_id, limit=int(args.get("limit", 20)), user_id=user_id)})
+        if name == "delete_memory":
+            ok = db.delete_memory(device_id, int(args["memory_id"]), user_id=user_id)
+            return json.dumps({"ok": ok, "memory_id": args["memory_id"]})
         desktop_names = {
-            "open_url", "open_path", "list_directory", "read_text_file",
+            "launch_app", "open_url", "open_path", "search_files", "list_directory", "read_text_file",
             "write_text_file", "clipboard_get", "clipboard_set", "send_notification",
+            "get_system_info", "get_volume", "set_volume",
         }
         if name in desktop_names:
-            return json.dumps(run_desktop_tool(name, args))
+            result = run_desktop_tool(name, args)
+            result.setdefault("ok", False)
+            result["tool"] = name
+            return json.dumps(result)
         return json.dumps({"error": f"Unknown tool: {name}"})
     except Exception as e:
         return json.dumps({"error": str(e)})

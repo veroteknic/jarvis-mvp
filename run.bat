@@ -6,6 +6,6 @@ if not exist .venv (
 call .venv\Scripts\activate.bat
 pip install -r requirements.txt
 if not exist .env (
-  copy .env.example .env >nul
+  python env_setup.py
 )
-uvicorn app:app --reload --host 0.0.0.0 --port 8000
+uvicorn app:app --reload --host 127.0.0.1 --port 8000

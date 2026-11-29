@@ -13,7 +13,12 @@ from pathlib import Path
 
 import uvicorn
 
-from app import app as fastapi_app
+from env_setup import ensure_env_file
+
+# Create a starter .env only if one does not exist. Never overwrite user config.
+ensure_env_file()
+
+from app import app as fastapi_app  # noqa: E402
 
 
 def _find_free_port(start: int = 8765) -> int:
@@ -49,7 +54,7 @@ def main() -> None:
 
     try:
         import webview  # pywebview
-        webview.create_window("Jarvis", url, width=1200, height=800, min_size=(900, 600))
+        webview.create_window("CARLA", url, width=1200, height=800, min_size=(900, 600))
         webview.start()
     except Exception:
         webbrowser.open(url)
