@@ -54,9 +54,13 @@ uvicorn app:app --reload --host 127.0.0.1 --port 8000
 
 Open http://127.0.0.1:8000
 
-## Run Tauri desktop shell (foundation, in progress)
+## Tauri desktop app (primary release)
 
-The Tauri shell is the intended native desktop home for CARLA. It starts/manages the Python backend and loads the existing CARLA UI. Keep the Python launch path available as fallback.
+The Tauri shell is the primary Windows desktop application. It starts/manages the bundled Python backend, loads the existing CARLA UI, and supports signed auto-updates via GitHub Releases.
+
+See [`docs/RELEASE_AND_UPDATES.md`](docs/RELEASE_AND_UPDATES.md) for release, signing, updater channels, and GitHub Secrets.
+
+### Dev run
 
 ```powershell
 # 1) Python deps ready

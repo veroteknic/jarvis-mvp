@@ -17,3 +17,8 @@ desktop_agent_rs/target/
 src-tauri/target/
 src-tauri/gen/
 node_modules/
+
+release-assets/
+backend_server.spec
+*.spec.bak
+

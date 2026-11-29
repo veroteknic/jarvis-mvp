@@ -14,8 +14,10 @@ use std::{
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, State, WindowEvent,
+    Emitter, Manager, State, WindowEvent,
 };
+use tauri_plugin_updater::UpdaterExt;
+use url::Url;
 
 #[cfg(windows)]
 mod win_job {
@@ -145,6 +147,15 @@ fn find_free_port() -> Option<u16> {
     TcpListener::bind(("127.0.0.1", 0)).ok().and_then(|l| l.local_addr().ok().map(|a| a.port()))
 }
 
+fn bundled_backend_exe(resource_dir: &Path) -> Option<PathBuf> {
+    let candidates = [
+        resource_dir.join("backend").join("carla-backend.exe"),
+        resource_dir.join("backend").join("carla-backend").join("carla-backend.exe"),
+        resource_dir.join("carla-backend.exe"),
+    ];
+    candidates.into_iter().find(|p| p.exists())
+}
+
 fn python_executable(project: &Path) -> PathBuf {
     if let Ok(p) = std::env::var("CARLA_PYTHON") {
         let pb = PathBuf::from(p);
@@ -153,6 +164,38 @@ fn python_executable(project: &Path) -> PathBuf {
     let venv = project.join(".venv").join("Scripts").join("python.exe");
     if venv.exists() { return venv; }
     PathBuf::from("python")
+}
+
+fn backend_command(project: &Path, port: u16, data_dir: &Path, resource_dir: Option<&Path>) -> (Command, String) {
+    if let Ok(exe) = std::env::var("CARLA_BACKEND_EXE") {
+        let pb = PathBuf::from(exe);
+        if pb.exists() {
+            let mut cmd = Command::new(&pb);
+            cmd.arg("--host").arg("127.0.0.1")
+                .arg("--port").arg(port.to_string())
+                .arg("--data-dir").arg(data_dir.to_string_lossy().to_string());
+            return (cmd, pb.to_string_lossy().to_string());
+        }
+    }
+    if let Some(rd) = resource_dir {
+        if let Some(exe) = bundled_backend_exe(rd) {
+            let mut cmd = Command::new(&exe);
+            cmd.current_dir(exe.parent().unwrap_or(rd));
+            cmd.arg("--host").arg("127.0.0.1")
+                .arg("--port").arg(port.to_string())
+                .arg("--data-dir").arg(data_dir.to_string_lossy().to_string());
+            return (cmd, exe.to_string_lossy().to_string());
+        }
+    }
+    let py = python_executable(project);
+    let mut cmd = Command::new(&py);
+    cmd.current_dir(project)
+        .arg("-m").arg("uvicorn").arg("app:app")
+        .arg("--host").arg("127.0.0.1")
+        .arg("--port").arg(port.to_string())
+        .env("PYTHONUNBUFFERED", "1")
+        .env("JARVIS_DATA_DIR", data_dir.to_string_lossy().to_string());
+    (cmd, py.to_string_lossy().to_string())
 }
 
 fn append_log(log_path: &Path, line: &str) {
@@ -220,7 +263,7 @@ fn stop_backend(manager: &SharedBackend) {
     }
 }
 
-fn start_backend(manager: SharedBackend) {
+fn start_backend(manager: SharedBackend, resource_dir: Option<PathBuf>) {
     {
         let mut m = match manager.lock() { Ok(v) => v, Err(_) => return };
         if let Some(ref mut child) = m.child {
@@ -254,20 +297,11 @@ fn start_backend(manager: SharedBackend) {
             return;
         }
     };
-    let py = python_executable(&project);
-    append_log(&log_path, &format!("python={} port={}", py.display(), port));
-
-    let mut cmd = Command::new(&py);
-    cmd.current_dir(&project)
-        .arg("-m")
-        .arg("uvicorn")
-        .arg("app:app")
-        .arg("--host")
-        .arg("127.0.0.1")
-        .arg("--port")
-        .arg(port.to_string())
-        .env("PYTHONUNBUFFERED", "1")
-        .env("JARVIS_DATA_DIR", data_dir(&project).to_string_lossy().to_string())
+    let dd = data_dir(&project);
+    let (mut cmd, cmd_desc) = backend_command(&project, port, &dd, resource_dir.as_deref());
+    append_log(&log_path, &format!("backend_cmd={} port={} data_dir={}", cmd_desc, port, dd.display()));
+    cmd.env("PYTHONUNBUFFERED", "1")
+        .env("JARVIS_DATA_DIR", dd.to_string_lossy().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -275,7 +309,7 @@ fn start_backend(manager: SharedBackend) {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let msg = format!("Failed to spawn backend: {}. Python: {}", e, py.display());
+            let msg = format!("Failed to spawn backend: {}. Command: {}", e, cmd_desc);
             append_log(&log_path, &msg);
             set_state(&manager, "error", msg, None, Some(port), None);
             return;
@@ -386,10 +420,11 @@ fn backend_status(state: State<'_, SharedBackend>) -> BackendState {
 }
 
 #[tauri::command]
-fn restart_backend(state: State<'_, SharedBackend>) -> BackendState {
+fn restart_backend(app: tauri::AppHandle, state: State<'_, SharedBackend>) -> BackendState {
     let manager = state.inner().clone();
     stop_backend(&manager);
-    start_backend(manager.clone());
+    let resource_dir = app.path().resource_dir().ok();
+    start_backend(manager.clone(), resource_dir);
     backend_status(state)
 }
 
@@ -397,6 +432,115 @@ fn restart_backend(state: State<'_, SharedBackend>) -> BackendState {
 fn quit_app(app: tauri::AppHandle, state: State<'_, SharedBackend>) {
     stop_backend(state.inner());
     app.exit(0);
+}
+
+#[derive(Clone, Serialize)]
+struct UpdateInfo {
+    available: bool,
+    current_version: String,
+    version: Option<String>,
+    date: Option<String>,
+    body: Option<String>,
+    channel: String,
+}
+
+fn update_channel_name(project: &Path) -> String {
+    if let Ok(v) = std::env::var("CARLA_UPDATE_CHANNEL") {
+        let v = v.trim().to_lowercase();
+        if v == "stable" || v == "beta" { return v; }
+    }
+    let channel_file = data_dir(project).join("update-channel.txt");
+    if let Ok(v) = fs::read_to_string(&channel_file) {
+        let v = v.trim().to_lowercase();
+        if v == "stable" || v == "beta" { return v; }
+    }
+    let current = env!("CARGO_PKG_VERSION");
+    if current.contains('-') { "beta".to_string() } else { "stable".to_string() }
+}
+
+fn updater_endpoints(channel: &str) -> Vec<Url> {
+    let base = std::env::var("CARLA_UPDATE_ENDPOINT_BASE")
+        .unwrap_or_else(|_| "https://github.com/veroteknic/jarvis-mvp/releases".to_string());
+    let base = base.trim_end_matches('/');
+    let name = if channel == "beta" { "latest-beta.json" } else { "latest.json" };
+    // Stable channel checks stable endpoint only. Beta checks beta endpoint only.
+    let url = format!("{}/latest/download/{}", base, name);
+    Url::parse(&url).into_iter().collect()
+}
+
+#[tauri::command]
+fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+fn update_channel(state: State<'_, SharedBackend>) -> String {
+    let project = state.lock().map(|m| m.project_dir.clone()).unwrap_or_else(|_| project_dir());
+    update_channel_name(&project)
+}
+
+#[tauri::command]
+async fn check_for_update(app: tauri::AppHandle, state: State<'_, SharedBackend>) -> Result<UpdateInfo, String> {
+    let project = state.lock().map(|m| m.project_dir.clone()).map_err(|_| "state lock poisoned".to_string())?;
+    let channel = update_channel_name(&project);
+    let endpoints = updater_endpoints(&channel);
+    let mut builder = app.updater_builder();
+    if !endpoints.is_empty() {
+        builder = builder.endpoints(endpoints).map_err(|e| e.to_string())?;
+    }
+    let updater = builder.build().map_err(|e| e.to_string())?;
+    let update = updater.check().await.map_err(|e| e.to_string())?;
+    let current = app.package_info().version.to_string();
+    if let Some(u) = update {
+        let version = u.version.clone();
+        let is_prerelease = version.contains('-');
+        if channel == "stable" && is_prerelease {
+            return Ok(UpdateInfo { available: false, current_version: current, version: Some(version), date: u.date.map(|d| d.to_string()), body: u.body.clone(), channel });
+        }
+        Ok(UpdateInfo { available: true, current_version: current, version: Some(version), date: u.date.map(|d| d.to_string()), body: u.body.clone(), channel })
+    } else {
+        Ok(UpdateInfo { available: false, current_version: current, version: None, date: None, body: None, channel })
+    }
+}
+
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle, state: State<'_, SharedBackend>) -> Result<String, String> {
+    let project = state.lock().map(|m| m.project_dir.clone()).map_err(|_| "state lock poisoned".to_string())?;
+    let channel = update_channel_name(&project);
+    let endpoints = updater_endpoints(&channel);
+    let mut builder = app.updater_builder();
+    if !endpoints.is_empty() {
+        builder = builder.endpoints(endpoints).map_err(|e| e.to_string())?;
+    }
+    let updater = builder.build().map_err(|e| e.to_string())?;
+    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+        return Err("No update available".to_string());
+    };
+    let version = update.version.clone();
+    let is_prerelease = version.contains('-');
+    if channel == "stable" && is_prerelease {
+        return Err("Stable channel refused prerelease update".to_string());
+    }
+
+    let app_for_progress = app.clone();
+    let version_for_progress = version.clone();
+    let mut downloaded: u64 = 0;
+    let bytes = update.download(
+        move |chunk_len, content_len| {
+            downloaded += chunk_len as u64;
+            let _ = app_for_progress.emit("update-progress", serde_json::json!({
+                "downloaded": downloaded,
+                "total": content_len,
+                "version": version_for_progress,
+            }));
+        },
+        || {},
+    ).await.map_err(|e| format!("Download failed: {e}"))?;
+
+    // Stop backend before installing to avoid file locks.
+    stop_backend(state.inner());
+    update.install(bytes).map_err(|e| format!("Install failed: {e}"))?;
+    Ok(version)
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
@@ -434,13 +578,18 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(manager.clone())
-        .invoke_handler(tauri::generate_handler![backend_status, restart_backend, quit_app])
+        .invoke_handler(tauri::generate_handler![backend_status, restart_backend, quit_app, check_for_update, install_update, app_version, update_channel])
         .setup(move |app| {
+            let startup_resource = app.path().resource_dir().ok();
+            let tray_resource = app.path().resource_dir().ok();
             let show = MenuItem::with_id(app, "show", "Show CARLA", true, None::<&str>)?;
             let restart = MenuItem::with_id(app, "restart", "Restart Backend", true, None::<&str>)?;
+            let update = MenuItem::with_id(app, "update", "Check for Updates", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &restart, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &restart, &update, &quit])?;
 
             let mut tray = TrayIconBuilder::new()
                 .menu(&menu)
@@ -452,7 +601,11 @@ fn main() {
                         "restart" => {
                             let m = tray_manager.clone();
                             stop_backend(&m);
-                            start_backend(m);
+                            start_backend(m, tray_resource.clone());
+                        }
+                        "update" => {
+                            let _ = app.emit("update-check-requested", ());
+                            show_main_window(app);
                         }
                         "quit" => {
                             stop_backend(&tray_manager);
@@ -471,7 +624,7 @@ fn main() {
             }
             let _tray = tray.build(app)?;
 
-            start_backend(startup_manager.clone());
+            start_backend(startup_manager.clone(), startup_resource.clone());
             Ok(())
         })
         .on_window_event(move |window, event| {

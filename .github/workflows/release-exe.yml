@@ -1,10 +1,6 @@
-﻿name: Build Windows EXE
+﻿name: Build Windows EXE (legacy/dev fallback)
 
 on:
-  push:
-    branches: [ master ]
-  release:
-    types: [published]
   workflow_dispatch:
 
 jobs:
@@ -46,26 +42,10 @@ jobs:
 
       - name: Package artifact
         run: |
-          Compress-Archive -Path dist/Jarvis/* -DestinationPath dist/Jarvis-Windows.zip
+          Compress-Archive -Path dist/Jarvis/* -DestinationPath dist/Jarvis-Windows-legacy.zip
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Jarvis-Windows
-          path: dist/Jarvis-Windows.zip
-
-      - name: Publish rolling release on push
-        if: github.event_name == 'push'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: rolling-${{ github.sha }}
-          name: Rolling build ${{ github.sha }}
-          prerelease: true
-          make_latest: false
-          files: dist/Jarvis-Windows.zip
-
-      - name: Attach to release
-        if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/Jarvis-Windows.zip
+          name: Jarvis-Windows-legacy
+          path: dist/Jarvis-Windows-legacy.zip

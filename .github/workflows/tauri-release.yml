@@ -1,0 +1,159 @@
+﻿name: Release CARLA Tauri (Windows)
+
+on:
+  push:
+    branches: [ master ]
+    tags:
+      - 'v*'
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Release channel (stable or beta)'
+        required: false
+        default: 'beta'
+
+permissions:
+  contents: write
+
+jobs:
+  build-tauri-windows:
+    runs-on: windows-latest
+    env:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      CARLA_UPDATE_CHANNEL: ${{ github.event_name == 'release' && !github.event.release.prerelease && 'stable' || 'beta' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Build frozen Python backend (PyInstaller onedir)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path build\backend) { Remove-Item -Recurse -Force build\backend }
+          if (Test-Path dist\carla-backend) { Remove-Item -Recurse -Force dist\carla-backend }
+          pyinstaller --noconfirm --clean --name carla-backend --onedir --console `
+            --add-data "static;static" `
+            --add-data "persona.md;." `
+            --add-data ".env.example;." `
+            --hidden-import app `
+            --hidden-import db `
+            --hidden-import tools `
+            --hidden-import desktop `
+            --hidden-import desktop_agent_client `
+            --hidden-import auth `
+            --hidden-import paths `
+            --hidden-import env_setup `
+            --collect-submodules uvicorn `
+            --collect-submodules fastapi `
+            --collect-submodules starlette `
+            --collect-submodules anyio `
+            backend_server.py
+          if (!(Test-Path dist\carla-backend\carla-backend.exe)) { throw "carla-backend.exe missing" }
+
+      - name: Build Rust desktop agent
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable-x86_64-pc-windows-msvc
+          rustup default stable-x86_64-pc-windows-msvc
+          cargo build --release --manifest-path desktop_agent_rs/Cargo.toml
+          New-Item -ItemType Directory -Force dist\carla-backend\desktop_agent_rs\target\release | Out-Null
+          Copy-Item desktop_agent_rs\target\release\carla_desktop_agent.exe dist\carla-backend\desktop_agent_rs\target\release\carla_desktop_agent.exe -Force
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri -> target
+
+      - name: Install Tauri CLI
+        shell: pwsh
+        run: cargo install tauri-cli --version "^2.0.0" --locked
+
+      - name: Validate updater signing configuration
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "TAURI_SIGNING_PRIVATE_KEY secret is required for Tauri release builds."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
+            Write-Warning "TAURI_SIGNING_PRIVATE_KEY_PASSWORD is empty; this is only acceptable for unencrypted keys."
+          }
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw
+          if ($conf -match 'REPLACE_WITH_TAURI_UPDATER_PUBLIC_KEY') {
+            throw "src-tauri/tauri.conf.json still contains updater pubkey placeholder."
+          }
+
+      - name: Build Tauri application
+        shell: pwsh
+        working-directory: src-tauri
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo tauri build --bundles nsis
+
+      - name: Collect release artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+          $nsis = Get-ChildItem src-tauri\target\release\bundle\nsis -File
+          $nsis | ForEach-Object { Copy-Item $_.FullName release-assets\ -Force }
+          Get-ChildItem release-assets | Format-Table Name,Length
+
+      - name: Generate updater manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $channel = if ("${{ env.CARLA_UPDATE_CHANNEL }}" -eq "stable") { "stable" } else { "beta" }
+          $tag = "${{ github.ref_name }}"
+          if ("${{ github.event_name }}" -eq "push") { $tag = "carla-beta-${{ github.run_number }}-${{ github.sha }}" }
+          if ("${{ github.event_name }}" -eq "release") { $tag = "${{ github.event.release.tag_name }}" }
+          python scripts/generate_updater_manifest.py --assets-dir release-assets --version $ver --channel $channel --repo "${{ github.repository }}" --tag $tag --notes "CARLA $channel build $ver"
+          Get-ChildItem release-assets | Format-Table Name,Length
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: carla-tauri-windows
+          path: release-assets/*
+
+      - name: Publish rolling prerelease on master push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: carla-beta-${{ github.run_number }}-${{ github.sha }}
+          name: CARLA Beta ${{ github.run_number }} (${{ github.sha }})
+          prerelease: true
+          make_latest: false
+          draft: false
+          generate_release_notes: true
+          files: release-assets/*
+
+      - name: Publish tag/release build
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ github.event_name == 'release' && github.event.release.prerelease || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
+          files: release-assets/*
+          generate_release_notes: true

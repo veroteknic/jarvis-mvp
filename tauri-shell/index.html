@@ -25,9 +25,14 @@
     <p id="subtitle">Starting the local CARLA backend...</p>
     <div id="status" class="status">Initializing Tauri shell...</div>
     <div class="actions">
+      <button id="openCarla" style="display:none">Open CARLA</button>
       <button id="retry" style="display:none">Retry backend startup</button>
+      <button id="checkUpdate" class="secondary">Check for updates</button>
+      <button id="installUpdate" style="display:none">Download & install update</button>
+      <button id="restartAfterUpdate" style="display:none">Restart now</button>
       <button id="quit" class="secondary">Quit</button>
     </div>
+    <div id="updateStatus" class="status" style="margin-top:10px; display:none"></div>
     <small>The Python backend owns AI, memory and tools. This Tauri shell manages the desktop lifecycle.</small>
   </div>
   <script>
@@ -35,7 +40,69 @@
     const subtitle = document.getElementById('subtitle');
     const retry = document.getElementById('retry');
     const quit = document.getElementById('quit');
+    const openCarla = document.getElementById('openCarla');
+    const checkUpdate = document.getElementById('checkUpdate');
+    const installUpdate = document.getElementById('installUpdate');
+    const restartAfterUpdate = document.getElementById('restartAfterUpdate');
+    const updateStatus = document.getElementById('updateStatus');
     let poller;
+    let pendingUpdate = null;
+    let readyUrl = null;
+    openCarla.addEventListener('click', () => { if (readyUrl) window.location.replace(readyUrl); });
+
+    function setUpdateStatus(text, isError=false, show=true) {
+      updateStatus.style.display = show ? 'block' : 'none';
+      updateStatus.textContent = text;
+      updateStatus.className = 'status' + (isError ? ' error' : '');
+    }
+
+    async function checkUpdates(manual=true) {
+      try {
+        setUpdateStatus(manual ? 'Checking for updates...' : 'Checking for updates in background...');
+        const info = await invoke('check_for_update');
+        if (info.available) {
+          pendingUpdate = info;
+          setUpdateStatus(`Update available: ${info.current_version} -> ${info.version}\nChannel: ${info.channel}\n${info.body || ''}`.trim());
+          installUpdate.style.display = 'inline-block';
+        } else {
+          pendingUpdate = null;
+          installUpdate.style.display = 'none';
+          setUpdateStatus(`No update available. Current: ${info.current_version} (channel: ${info.channel})`, false, manual);
+        }
+      } catch (e) {
+        setUpdateStatus('Update check failed: ' + String(e), true, manual);
+      }
+    }
+
+    checkUpdate.addEventListener('click', () => checkUpdates(true));
+    installUpdate.addEventListener('click', async () => {
+      installUpdate.disabled = true;
+      setUpdateStatus('Downloading and installing update... signature is verified by Tauri updater.');
+      try {
+        if (window.__TAURI__?.event?.listen) {
+          await window.__TAURI__.event.listen('update-progress', (e) => {
+            const p = e.payload || {};
+            const total = p.total ? ` / ${p.total}` : '';
+            setUpdateStatus(`Downloading ${p.version || ''}: ${p.downloaded || 0}${total} bytes`);
+          });
+        }
+        const version = await invoke('install_update');
+        setUpdateStatus(`Update ${version} installed. Restart CARLA to finish.`);
+        restartAfterUpdate.style.display = 'inline-block';
+      } catch (e) {
+        setUpdateStatus('Update failed: ' + String(e), true, true);
+      } finally {
+        installUpdate.disabled = false;
+      }
+    });
+    restartAfterUpdate.addEventListener('click', async () => {
+      try { await invoke('quit_app'); } catch {}
+      try { await window.__TAURI__.process.relaunch(); } catch {}
+    });
+    if (window.__TAURI__?.event?.listen) {
+      window.__TAURI__.event.listen('update-check-requested', () => checkUpdates(true));
+    }
+
 
     function setStatus(text, isError=false) {
       statusEl.textContent = text;
@@ -52,9 +119,11 @@
         const state = await invoke('backend_status');
         setStatus(JSON.stringify(state, null, 2), state.status === 'error' || state.status === 'crashed');
         if (state.status === 'ready' && state.url) {
-          subtitle.textContent = 'Backend ready. Loading CARLA interface...';
+          readyUrl = state.url;
+          subtitle.textContent = 'Backend ready. You can open CARLA now.';
+          openCarla.style.display = 'inline-block';
           clearInterval(poller);
-          window.location.replace(state.url);
+          checkUpdates(false);
           return;
         }
         if (state.status === 'error' || state.status === 'crashed') {
