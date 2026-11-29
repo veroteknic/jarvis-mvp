@@ -68,6 +68,16 @@
         </div>
         <div id="memories" class="list"></div>
       </div>
+      <div class="stat">
+        <label>Pending actions</label>
+        <div class="actions" style="margin-bottom:8px"><button onclick="refreshPendingActions()">Refresh</button></div>
+        <div id="pendingActions" class="list small">loading...</div>
+      </div>
+      <div class="stat">
+        <label>Action audit</label>
+        <div class="actions" style="margin-bottom:8px"><button onclick="refreshAudit()">Refresh</button></div>
+        <div id="audit" class="list small">loading...</div>
+      </div>
       <div class="stat" style="color:var(--muted); font-size:.78rem; line-height:1.45">
         <label>Try</label>
         open notepad<br>
@@ -195,6 +205,44 @@
       if (!(d.memories||[]).length) el.innerHTML = '<div class="small">no memories saved</div>';
     }
 
+    async function refreshPendingActions() {
+      const r = await fetch(`/api/actions/pending?device_id=${encodeURIComponent(deviceId)}`);
+      const d = await r.json();
+      const el = document.getElementById('pendingActions');
+      el.innerHTML = '';
+      (d.pending_actions || []).forEach(a => {
+        const div = document.createElement('div');
+        div.className = 'mem';
+        const args = a.args_json || '{}';
+        div.innerHTML = `<div><strong>${escapeHtml(a.action)}</strong> <span class="small">[${escapeHtml(a.risk||'medium')}]</span></div><div class="small">${escapeHtml(a.preview||args)}</div><div class="actions" style="margin-top:6px"><button onclick="confirmAction('${escapeHtml(a.id)}', true)">Confirm</button><button class="danger" onclick="confirmAction('${escapeHtml(a.id)}', false)">Reject</button></div>`;
+        el.appendChild(div);
+      });
+      if (!(d.pending_actions||[]).length) el.innerHTML = '<div class="small">no pending actions</div>';
+    }
+
+    async function refreshAudit() {
+      const r = await fetch(`/api/actions/audit?device_id=${encodeURIComponent(deviceId)}&limit=15`);
+      const d = await r.json();
+      const el = document.getElementById('audit');
+      el.innerHTML = '';
+      (d.actions || []).forEach(a => {
+        const div = document.createElement('div');
+        div.className = 'device';
+        div.innerHTML = `<div class="row"><div><strong>${escapeHtml(a.action)}</strong></div><div class="small">${escapeHtml(a.status)}</div></div><div class="small">${escapeHtml(a.ts||'')}</div>`;
+        el.appendChild(div);
+      });
+      if (!(d.actions||[]).length) el.innerHTML = '<div class="small">no action audit yet</div>';
+    }
+
+    async function confirmAction(id, approved) {
+      const r = await fetch('/api/actions/confirm', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id, device_id: deviceId, approved})});
+      const d = await r.json();
+      if (!r.ok) { addMsg('assistant', 'Action error: ' + (d.detail || 'unknown')); return; }
+      addMsg('assistant', approved ? `Action ${id} ${d.status}.` : `Action ${id} rejected.`, d.result ? [{tool:d.result.tool||'action', args:{id}, result:d.result}] : []);
+      await refreshPendingActions();
+      await refreshAudit();
+    }
+
     async function addMemoryPrompt() {
       const content = prompt('Memory to save (explicit, user-approved):');
       if (!content) return;
@@ -228,6 +276,8 @@
         if (d.conversation_id) { currentConversationId = d.conversation_id; localStorage.setItem('jarvis_conversation_id', String(d.conversation_id)); }
         addMsg('assistant', d.reply, d.tool_calls || []);
         await refreshConversations();
+        await refreshPendingActions();
+        await refreshAudit();
         if (/remember|forget|memory/i.test(msg)) await refreshMemories();
       } catch (e) {
         addMsg('assistant', 'error: ' + e.message);
@@ -243,6 +293,8 @@
       await checkHealth();
       await ensureConversation();
       await refreshMemories();
+      await refreshPendingActions();
+      await refreshAudit();
     })();
   </script>
 </body>

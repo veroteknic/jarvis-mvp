@@ -1,6 +1,8 @@
-name: Build Windows EXE
+﻿name: Build Windows EXE
 
 on:
+  push:
+    branches: [ master ]
   release:
     types: [published]
   workflow_dispatch:
@@ -8,6 +10,8 @@ on:
 jobs:
   build-windows:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -24,11 +28,16 @@ jobs:
         run: |
           pyinstaller --noconfirm --clean --name Jarvis --windowed `
             --add-data "static;static" `
+            --add-data "persona.md;." `
             --add-data ".env.example;." `
             --hidden-import app `
             --hidden-import db `
             --hidden-import tools `
             --hidden-import desktop `
+            --hidden-import desktop_agent_client `
+            --hidden-import auth `
+            --hidden-import paths `
+            --hidden-import env_setup `
             --collect-submodules uvicorn `
             --collect-submodules fastapi `
             --collect-submodules starlette `
@@ -44,6 +53,16 @@ jobs:
         with:
           name: Jarvis-Windows
           path: dist/Jarvis-Windows.zip
+
+      - name: Publish rolling release on push
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rolling-${{ github.sha }}
+          name: Rolling build ${{ github.sha }}
+          prerelease: true
+          make_latest: false
+          files: dist/Jarvis-Windows.zip
 
       - name: Attach to release
         if: github.event_name == 'release'

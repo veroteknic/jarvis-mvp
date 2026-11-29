@@ -291,6 +291,106 @@ def desktop_tool_specs() -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_windows",
+                "description": "List visible top-level windows on this PC.",
+                "parameters": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 100}}, "additionalProperties": False},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "focus_window",
+                "description": "Bring a window to foreground by title substring or PID.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"title": {"type": "string"}, "pid": {"type": "integer"}},
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "close_window",
+                "description": "Request a window to close by title substring or PID. Sensitive action; requires confirmation.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"title": {"type": "string"}, "pid": {"type": "integer"}, "confirmed": {"type": "boolean"}},
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_processes",
+                "description": "List running processes (top by CPU) on this PC.",
+                "parameters": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 100}}, "additionalProperties": False},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "kill_process",
+                "description": "Force stop a process by PID. Sensitive action; requires confirmation.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"pid": {"type": "integer"}, "confirmed": {"type": "boolean"}},
+                    "required": ["pid"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "create_directory",
+                "description": "Create a directory within allowed roots.",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"], "additionalProperties": False},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "move_path",
+                "description": "Move/rename a file or folder within allowed roots. Sensitive action; requires confirmation.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"src": {"type": "string"}, "dst": {"type": "string"}, "confirmed": {"type": "boolean"}},
+                    "required": ["src", "dst"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "copy_path",
+                "description": "Copy a file or folder within allowed roots.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"src": {"type": "string"}, "dst": {"type": "string"}},
+                    "required": ["src", "dst"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "delete_path",
+                "description": "Delete a file or folder within allowed roots by sending it to Recycle Bin. Sensitive action; requires confirmation.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}, "confirmed": {"type": "boolean"}},
+                    "required": ["path"],
+                    "additionalProperties": False,
+                },
+            },
+        },
     ]
 
 
@@ -473,6 +573,151 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($template)
             if r.returncode != 0:
                 return {"ok": False, "error": (r.stderr or r.stdout).strip()[:500]}
             return {"ok": True}
+        if name == "list_windows":
+            limit = int(args.get("limit", 30))
+            limit = max(1, min(limit, 100))
+            ps = f"Get-Process | Where-Object {{$_.MainWindowTitle}} | Select-Object -First {limit} Id,ProcessName,MainWindowTitle | ConvertTo-Json -Compress"
+            res = _ps_json(ps, timeout=15)
+            if not res.get("ok"):
+                return res
+            data = res.get("data", [])
+            if isinstance(data, dict):
+                data = [data]
+            if not isinstance(data, list):
+                data = []
+            windows = [{"pid": d.get("Id"), "process": d.get("ProcessName"), "title": d.get("MainWindowTitle")} for d in data if isinstance(d, dict)]
+            return {"ok": True, "windows": windows}
+
+        if name == "focus_window":
+            title = str(args.get("title", "")).strip()
+            pid = args.get("pid")
+            if not title and not pid:
+                return {"ok": False, "error": "title or pid required"}
+            if pid is not None:
+                ps = f"$p=Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue; if($p -and $p.MainWindowTitle){{ $ws=New-Object -ComObject WScript.Shell; $null=$ws.AppActivate($p.Id); @{{ok=$true;pid=$p.Id;title=$p.MainWindowTitle}} | ConvertTo-Json -Compress }} else {{ @{{ok=$false;error='window not found'}} | ConvertTo-Json -Compress }}"
+            else:
+                safe = title.replace("'", "''")
+                ps = f"$p=Get-Process | Where-Object {{$_.MainWindowTitle -like '*{safe}*'}} | Select-Object -First 1; if($p){{ $ws=New-Object -ComObject WScript.Shell; $null=$ws.AppActivate($p.Id); @{{ok=$true;pid=$p.Id;title=$p.MainWindowTitle}} | ConvertTo-Json -Compress }} else {{ @{{ok=$false;error='window not found'}} | ConvertTo-Json -Compress }}"
+            res = _ps_json(ps, timeout=15)
+            if not res.get("ok"):
+                return res
+            data = res.get("data", {})
+            if isinstance(data, dict):
+                data.setdefault("tool", "focus_window")
+                return data
+            return {"ok": False, "error": "Unexpected focus_window result"}
+
+        if name == "close_window":
+            if not bool(args.get("confirmed")):
+                return {"ok": False, "error": "confirmation required: close_window requires confirmed=true after user approval"}
+            title = str(args.get("title", "")).strip()
+            pid = args.get("pid")
+            if not title and not pid:
+                return {"ok": False, "error": "title or pid required"}
+            if pid is not None:
+                ps = f"$p=Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue; if($p){{ $ok=$p.CloseMainWindow(); Start-Sleep -Milliseconds 500; @{{ok=[bool]$ok;pid=$p.Id;title=$p.MainWindowTitle;exited=$p.HasExited}} | ConvertTo-Json -Compress }} else {{ @{{ok=$false;error='process not found'}} | ConvertTo-Json -Compress }}"
+            else:
+                safe = title.replace("'", "''")
+                ps = f"$p=Get-Process | Where-Object {{$_.MainWindowTitle -like '*{safe}*'}} | Select-Object -First 1; if($p){{ $ok=$p.CloseMainWindow(); Start-Sleep -Milliseconds 500; @{{ok=[bool]$ok;pid=$p.Id;title=$p.MainWindowTitle;exited=$p.HasExited}} | ConvertTo-Json -Compress }} else {{ @{{ok=$false;error='window not found'}} | ConvertTo-Json -Compress }}"
+            res = _ps_json(ps, timeout=20)
+            if not res.get("ok"):
+                return res
+            data = res.get("data", {})
+            return data if isinstance(data, dict) else {"ok": False, "error": "Unexpected close_window result"}
+
+        if name == "list_processes":
+            limit = int(args.get("limit", 30))
+            limit = max(1, min(limit, 100))
+            ps = f"Get-Process | Sort-Object CPU -Descending | Select-Object -First {limit} Id,ProcessName,CPU,WorkingSet64,Path | ConvertTo-Json -Compress"
+            res = _ps_json(ps, timeout=20)
+            if not res.get("ok"):
+                return res
+            data = res.get("data", [])
+            if isinstance(data, dict):
+                data = [data]
+            if not isinstance(data, list):
+                data = []
+            procs = []
+            for d in data:
+                if not isinstance(d, dict):
+                    continue
+                procs.append({"pid": d.get("Id"), "name": d.get("ProcessName"), "cpu": d.get("CPU"), "memory_bytes": d.get("WorkingSet64"), "path": d.get("Path")})
+            return {"ok": True, "processes": procs}
+
+        if name == "kill_process":
+            if not bool(args.get("confirmed")):
+                return {"ok": False, "error": "confirmation required: kill_process requires confirmed=true after user approval"}
+            pid = args.get("pid")
+            if pid is None:
+                return {"ok": False, "error": "pid required"}
+            pid = int(pid)
+            ps = f"Stop-Process -Id {pid} -Force -ErrorAction Stop; @{{ok=$true;pid={pid}}} | ConvertTo-Json -Compress"
+            res = _ps_json(ps, timeout=20)
+            if not res.get("ok"):
+                return res
+            data = res.get("data", {"ok": True, "pid": pid})
+            return data if isinstance(data, dict) else {"ok": True, "pid": pid}
+
+        if name == "create_directory":
+            ok, p, err = _is_allowed(args["path"])
+            if not ok or p is None:
+                return {"ok": False, "error": err}
+            p.mkdir(parents=True, exist_ok=True)
+            return {"ok": True, "path": str(p), "created": True}
+
+        if name == "move_path":
+            if not bool(args.get("confirmed")):
+                return {"ok": False, "error": "confirmation required: move_path requires confirmed=true after user approval"}
+            ok1, src, err1 = _is_allowed(args["src"])
+            ok2, dst, err2 = _is_allowed(args["dst"])
+            if not ok1 or src is None:
+                return {"ok": False, "error": err1}
+            if not ok2 or dst is None:
+                return {"ok": False, "error": err2}
+            if not src.exists():
+                return {"ok": False, "error": f"Source not found: {src}"}
+            if dst.exists():
+                return {"ok": False, "error": f"Destination exists: {dst}"}
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            return {"ok": True, "src": str(src), "dst": str(dst), "moved": True}
+
+        if name == "copy_path":
+            ok1, src, err1 = _is_allowed(args["src"])
+            ok2, dst, err2 = _is_allowed(args["dst"])
+            if not ok1 or src is None:
+                return {"ok": False, "error": err1}
+            if not ok2 or dst is None:
+                return {"ok": False, "error": err2}
+            if not src.exists():
+                return {"ok": False, "error": f"Source not found: {src}"}
+            if dst.exists():
+                return {"ok": False, "error": f"Destination exists: {dst}"}
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if src.is_dir():
+                shutil.copytree(str(src), str(dst))
+            else:
+                shutil.copy2(str(src), str(dst))
+            return {"ok": True, "src": str(src), "dst": str(dst), "copied": True}
+
+        if name == "delete_path":
+            if not bool(args.get("confirmed")):
+                return {"ok": False, "error": "confirmation required: delete_path requires confirmed=true after user approval"}
+            ok, p, err = _is_allowed(args["path"])
+            if not ok or p is None:
+                return {"ok": False, "error": err}
+            if not p.exists():
+                return {"ok": False, "error": f"Path not found: {p}"}
+            ps_path = str(p).replace("'", "''")
+            if p.is_dir():
+                ps = f"Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{ps_path}','OnlyErrorDialogs','SendToRecycleBin'); @{{ok=$true}} | ConvertTo-Json -Compress"
+            else:
+                ps = f"Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{ps_path}','OnlyErrorDialogs','SendToRecycleBin'); @{{ok=$true}} | ConvertTo-Json -Compress"
+            res = _ps_json(ps, timeout=20)
+            if not res.get("ok"):
+                return res
+            return {"ok": True, "path": str(p), "recycled": True}
+
         if name == "get_system_info":
             info = {
                 "platform": platform.platform(),

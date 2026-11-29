@@ -8,7 +8,7 @@ from typing import Any
 from paths import backup_db, db_path
 
 DB_PATH = db_path()
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def set_db_path(path: str | Path) -> None:
@@ -106,6 +106,33 @@ def init_db() -> None:
                 outcome TEXT NOT NULL,
                 detail_json TEXT NOT NULL DEFAULT '{}'
             );
+            CREATE TABLE IF NOT EXISTS action_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                user_id INTEGER,
+                device_id TEXT,
+                conversation_id INTEGER,
+                action TEXT NOT NULL,
+                args_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL,
+                confirmed INTEGER NOT NULL DEFAULT 0,
+                result_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE IF NOT EXISTS pending_actions (
+                id TEXT PRIMARY KEY,
+                ts TEXT NOT NULL,
+                user_id INTEGER,
+                device_id TEXT NOT NULL,
+                conversation_id INTEGER,
+                action TEXT NOT NULL,
+                args_json TEXT NOT NULL DEFAULT '{}',
+                preview TEXT NOT NULL DEFAULT '',
+                risk TEXT NOT NULL DEFAULT 'medium',
+                status TEXT NOT NULL DEFAULT 'pending',
+                confirmed_at TEXT,
+                executed_at TEXT,
+                result_json TEXT
+            );
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 device_id TEXT NOT NULL,
@@ -172,6 +199,9 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, revoked_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_events(ts)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_action_audit_ts ON action_audit(ts DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_action_audit_device ON action_audit(device_id, ts DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_actions_device ON pending_actions(device_id, ts DESC)")
         _set_schema_version(conn, SCHEMA_VERSION)
 
 
@@ -588,3 +618,50 @@ def search_memories(device_id: str, query: str, limit: int = 5, user_id: int | N
 def re_split_terms(query: str) -> list[str]:
     import re
     return re.findall(r"[A-Za-z0-9_']+", query or "")
+
+# --- Action audit / pending confirmations ---
+
+def log_action(device_id: str | None, action: str, args: dict | None, status: str, confirmed: bool = False, result: dict | None = None, user_id: int | None = None, conversation_id: int | None = None) -> int:
+    with get_conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO action_audit(ts, user_id, device_id, conversation_id, action, args_json, status, confirmed, result_json)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (now_iso(), user_id, device_id, conversation_id, action, json.dumps(args or {}), status, 1 if confirmed else 0, json.dumps(result or {})),
+        )
+        return int(cur.lastrowid)
+
+
+def create_pending_action(action_id: str, device_id: str, action: str, args: dict | None, preview: str, risk: str = "medium", user_id: int | None = None, conversation_id: int | None = None) -> dict:
+    ts = now_iso()
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO pending_actions(id, ts, user_id, device_id, conversation_id, action, args_json, preview, risk, status)
+               VALUES (?,?,?,?,?,?,?,?,?, 'pending')""",
+            (action_id, ts, user_id, device_id, conversation_id, action, json.dumps(args or {}), preview, risk),
+        )
+        row = conn.execute("SELECT * FROM pending_actions WHERE id = ?", (action_id,)).fetchone()
+    return dict(row) if row else {"id": action_id}
+
+
+def get_pending_action(action_id: str) -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM pending_actions WHERE id = ?", (action_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def resolve_pending_action(action_id: str, status: str, result: dict | None = None, confirmed: bool = False) -> None:
+    ts = now_iso()
+    with get_conn() as conn:
+        if confirmed:
+            conn.execute("UPDATE pending_actions SET status=?, confirmed_at=?, executed_at=?, result_json=? WHERE id=?", (status, ts, ts, json.dumps(result or {}), action_id))
+        else:
+            conn.execute("UPDATE pending_actions SET status=?, executed_at=?, result_json=? WHERE id=?", (status, ts, json.dumps(result or {}), action_id))
+
+
+def list_action_audit(device_id: str | None = None, limit: int = 50) -> list[dict]:
+    with get_conn() as conn:
+        if device_id:
+            rows = conn.execute("SELECT * FROM action_audit WHERE device_id=? ORDER BY id DESC LIMIT ?", (device_id, limit)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM action_audit ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]

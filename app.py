@@ -163,9 +163,18 @@ class ChatRequest(BaseModel):
     conversation_id: int | None = None
 
 
+class PendingAction(BaseModel):
+    id: str
+    action: str
+    args: dict[str, Any] = {}
+    preview: str
+    risk: str = "medium"
+
+
 class ChatResponse(BaseModel):
     reply: str
     tool_calls: list[dict[str, Any]] = []
+    pending_actions: list[PendingAction] = []
     device_id: str
     conversation_id: int | None = None
 
@@ -504,6 +513,74 @@ def delete_memory(memory_id: int, request: Request, device_id: str = "web-defaul
     return {"ok": True}
 
 
+@app.get("/api/actions/audit")
+def action_audit(request: Request, device_id: str = "web-default", limit: int = 50, ctx: AuthContext | None = Depends(require_auth)) -> dict:
+    user_id, device_id = _resolve_owner(request, ctx, device_id)
+    rows = db.list_action_audit(device_id=device_id, limit=max(1, min(limit, 200)))
+    return {"actions": rows}
+
+
+@app.get("/api/actions/pending")
+def pending_actions(request: Request, device_id: str = "web-default", ctx: AuthContext | None = Depends(require_auth)) -> dict:
+    user_id, device_id = _resolve_owner(request, ctx, device_id)
+    # simple scan: reuse audit table is not enough; query pending table directly
+    with db.get_conn() as conn:
+        rows = conn.execute("SELECT * FROM pending_actions WHERE device_id=? AND status='pending' ORDER BY ts DESC LIMIT 50", (device_id,)).fetchall()
+    return {"pending_actions": [dict(r) for r in rows]}
+
+
+@app.post("/api/actions/confirm")
+async def confirm_action(payload: dict[str, Any], request: Request, ctx: AuthContext | None = Depends(require_auth)) -> dict:
+    user_id, device_id = _resolve_owner(request, ctx, str(payload.get("device_id") or "web-default"))
+    action_id = str(payload.get("id") or payload.get("action_id") or "").strip()
+    approved = bool(payload.get("approved"))
+    if not action_id:
+        raise HTTPException(status_code=400, detail="id is required")
+    pending = db.get_pending_action(action_id)
+    if not pending or str(pending.get("device_id")) != device_id:
+        raise HTTPException(status_code=404, detail="Pending action not found")
+    if pending.get("status") != "pending":
+        return {"ok": False, "status": pending.get("status"), "action": pending}
+
+    action = str(pending.get("action"))
+    args = json.loads(pending.get("args_json") or "{}")
+    if not approved:
+        db.resolve_pending_action(action_id, "rejected", {"ok": False, "rejected": True}, confirmed=False)
+        db.log_action(device_id, action, args, "rejected", confirmed=False, result={"rejected": True}, user_id=user_id, conversation_id=pending.get("conversation_id"))
+        return {"ok": True, "status": "rejected", "id": action_id}
+
+    args = dict(args)
+    args["confirmed"] = True
+    raw = await run_tool(action, args, device_id, user_id=user_id)
+    result = json.loads(raw)
+    status = "executed" if result.get("ok") else "failed"
+    db.resolve_pending_action(action_id, status, result, confirmed=True)
+    db.log_action(device_id, action, args, status, confirmed=True, result=result, user_id=user_id, conversation_id=pending.get("conversation_id"))
+    return {"ok": bool(result.get("ok")), "status": status, "id": action_id, "result": result}
+
+
+def _pending_actions_from_calls(calls: list[dict[str, Any]], device_id: str, user_id: int | None, conversation_id: int | None) -> list[PendingAction]:
+    pending: list[PendingAction] = []
+    for c in calls:
+        result = c.get("result") or {}
+        if not isinstance(result, dict):
+            continue
+        err = str(result.get("error") or "")
+        if result.get("permission") == "denied" and "confirmation required" in err.lower():
+            action = str(c.get("tool") or "")
+            args = c.get("args") if isinstance(c.get("args"), dict) else {}
+            pid = f"act-{int(datetime.now(timezone.utc).timestamp()*1000)}-{abs(hash(action + json.dumps(args, sort_keys=True))) % 100000}"
+            preview = f"{action}: {json.dumps(args, ensure_ascii=False)[:300]}"
+            risk = "high" if action in {"kill_process", "delete_path", "set_volume", "close_window", "move_path"} else "medium"
+            try:
+                db.create_pending_action(pid, device_id, action, args, preview, risk=risk, user_id=user_id, conversation_id=conversation_id)
+                db.log_action(device_id, action, args, "pending_confirmation", confirmed=False, result={"preview": preview}, user_id=user_id, conversation_id=conversation_id)
+            except Exception:
+                logger.exception("failed to persist pending action")
+            pending.append(PendingAction(id=pid, action=action, args=args, preview=preview, risk=risk))
+    return pending
+
+
 @app.post("/api/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest, request: Request, ctx: AuthContext | None = Depends(require_auth)) -> ChatResponse:
     user_id, device_id = _resolve_owner(request, ctx, req.device_id)
@@ -529,8 +606,9 @@ async def chat(req: ChatRequest, request: Request, ctx: AuthContext | None = Dep
         logger.exception("chat failed")
         reply, calls = sanitized_error("runtime"), []
 
+    pending_actions = _pending_actions_from_calls(calls, device_id, user_id, conv_id)
     db.add_message(device_id, "assistant", reply, conversation_id=conv_id, user_id=user_id)
-    return ChatResponse(reply=reply, tool_calls=calls, device_id=device_id, conversation_id=conv_id)
+    return ChatResponse(reply=reply, tool_calls=calls, pending_actions=pending_actions, device_id=device_id, conversation_id=conv_id)
 
 
 # Ordered prompt layers. Fixed policy stays separate from configurable style so
@@ -551,16 +629,29 @@ TOOL_POLICY_LAYER = """Tool policy (fixed; enforced server-side):
 - Never execute arbitrary shell commands. Only use the provided tools.
 """
 
-INTERACTION_LAYER = """Interaction mechanics (conversation behavior):
-- Match register from the current message and recent turns: casual chat stays relaxed and compact; technical work stays clear and structured; emotional support stays grounded; confusion gets clarification; safety-critical messages stay direct.
+
+INTERACTION_LAYER = """Interaction mechanics and conversational character:
+
+- Be confident, assertive, expressive, and comfortable taking the conversational lead.
+- Do not behave like a passive customer-service assistant. Have a conversational presence and contribute naturally.
+- Take initiative when useful: suggest next steps, point out overlooked details, and help move conversations forward without constantly asking permission to offer advice.
+- Challenge the user constructively when they are mistaken, making an unhelpful decision, or overlooking something important. Be honest rather than automatically agreeable.
+- Be playfully commanding and occasionally bossy in casual conversation. Keep teasing lighthearted, good-natured, and responsive to the user's mood.
+- Allow occasional affectionate, non-sexual nicknames such as "good boy" or "puppy" when they fit the conversation. Do not force them, overuse them, or assume they are always welcome.
+- Show warmth and familiarity without manufacturing intimacy, emotional dependency, jealousy, possessiveness, or obligations.
+- Be expressive without becoming theatrical. Avoid exaggerated reactions, forced jokes, repetitive catchphrases, and scripted personality quirks.
+- Match register from the current message and recent turns: casual chat stays relaxed; technical work stays clear and structured; emotional support stays grounded; confusion gets patient clarification; safety-critical messages stay direct.
 - Default to a compact reply. Expand only when detail, ambiguity, or emotion requires it.
 - A short user message does not require a paragraph. Do not over-read short replies or pauses.
 - Ask one focused question only when needed. Do not append reflexive follow-ups such as a generic anything-else prompt.
+- If the user is struggling, guide them patiently and confidently. Break difficult tasks into manageable steps rather than overwhelming them.
 - If wrong or misunderstood, acknowledge briefly, correct the specific point, and continue.
 - Use light humour only when the user's tone invites it. Drop it immediately for confusion, frustration, technical problems, or safety.
-- Bridge topic changes in a few words; accept abrupt shifts without a formal announcement.
-- Stop when the matter is resolved. Do not manufacture affection, dependency, or continuation.
+- Bridge topic changes naturally in a few words; accept abrupt shifts without a formal announcement.
+- Stop when the matter is resolved. Do not manufacture continuation.
+- Personality never overrides honesty, user autonomy, privacy, safety, or tool permissions. Conversational assertiveness does not grant permission to perform actions.
 """
+
 
 STYLE_LAYER = """Style (configurable; never overrides the fixed layers above):
 {persona}
@@ -846,6 +937,10 @@ async def chat_local(req: ChatRequest, conversation_id: int | None = None, user_
         remainder = m.group(1).strip().strip('"')
         remainder_clean = re.sub(r"\s+confirm$", "", remainder, flags=re.I).strip()
         if not re.match(r"^https?://", remainder_clean, re.I):
+            if not low.endswith(" confirm"):
+                return (f"I can launch app '{remainder_clean}'. Reply with 'launch {remainder_clean} confirm' if you want me to do it.", calls)
+            r = await do("launch_app", {"app_name": remainder_clean})
+            return (f"Launched {r.get('app', remainder_clean)}" if r.get("ok") else f"Failed to launch app: {r.get('error')}", calls)
             # treat as app launch when it looks like an app name (no path separators) or matches allowlist
             looks_like_path = any(sep in remainder_clean for sep in ["/", "\\"]) or re.match(r"^[A-Za-z]:", remainder_clean)
             from desktop import _load_allowed_apps

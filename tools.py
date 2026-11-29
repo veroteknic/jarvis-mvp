@@ -161,9 +161,11 @@ SENSITIVE_TOOLS = {
     "launch_app", "open_url", "open_path", "read_text_file", "write_text_file",
     "clipboard_get", "clipboard_set", "send_notification", "search_files",
     "get_system_info", "get_volume", "set_volume",
+    "list_windows", "focus_window", "close_window", "list_processes", "kill_process",
+    "create_directory", "move_path", "copy_path", "delete_path",
 }
 
-CONFIRM_REQUIRED = {"set_volume"}
+CONFIRM_REQUIRED = {"set_volume", "close_window", "kill_process", "delete_path", "move_path"}
 CONFIRM_IF_OVERWRITE = {"write_text_file"}
 
 
@@ -179,11 +181,15 @@ def check_tool_permission(name: str, args: dict[str, Any]) -> tuple[bool, str]:
         if not bool(args.get("confirmed")):
             return False, f"confirmation required: {name} requires confirmed=true after user approval"
         return True, "allowed_with_caution"
-    if name in {"launch_app", "open_path", "open_url", "clipboard_set", "send_notification", "clipboard_get", "read_text_file"}:
+    if name in {"launch_app", "open_path", "open_url", "clipboard_set", "send_notification", "clipboard_get", "read_text_file", "list_windows", "focus_window", "close_window", "list_processes", "kill_process", "create_directory", "move_path", "copy_path", "delete_path"}:
         if name == "open_url":
             url = str(args.get("url", ""))
             if not (url.startswith("http://") or url.startswith("https://")):
                 return False, "only http/https URLs allowed"
+        if name == "kill_process":
+            # Never allow force-killing random system-critical processes by name-only heuristics; require pid.
+            if not args.get("pid"):
+                return False, "kill_process requires pid"
         return True, "allowed_with_caution"
     if name in SENSITIVE_TOOLS:
         return False, "unknown sensitive tool policy"
@@ -227,11 +233,17 @@ async def run_tool(name: str, args: dict[str, Any], device_id: str, user_id: int
             "launch_app", "open_url", "open_path", "search_files", "list_directory", "read_text_file",
             "write_text_file", "clipboard_get", "clipboard_set", "send_notification",
             "get_system_info", "get_volume", "set_volume",
+            "list_windows", "focus_window", "close_window", "list_processes", "kill_process",
+            "create_directory", "move_path", "copy_path", "delete_path",
         }
         if name in desktop_names:
             result = run_desktop_tool(name, args)
             result.setdefault("ok", False)
             result["tool"] = name
+            try:
+                db.log_action(device_id, name, args, "ok" if result.get("ok") else "error", confirmed=bool(args.get("confirmed")), result=result, user_id=user_id)
+            except Exception:
+                pass
             return json.dumps(result)
         return json.dumps({"error": f"Unknown tool: {name}"})
     except Exception as e:
